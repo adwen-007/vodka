@@ -2967,7 +2967,7 @@ fn table_constants(
     // writes, read on the CPU from its system copy.
     let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-        let gpu = shadow.gpu(address);
+        let gpu = shadow.recorded_gpu(list, address);
         let reason = if !gpu.is_multiple_of(256) {
             if address.is_multiple_of(256) {
                 inc_card_constants(7);
@@ -2989,7 +2989,7 @@ fn table_constants(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             inc_card_constants(which);
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::At(shadow.recorded_copy_source(list).clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -3831,7 +3831,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         return Ok(None);
     };
     let len = shadow.left(address).min(1 << 16);
-    let gpu = shadow.gpu(address);
+    let gpu = shadow.recorded_gpu(list, address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
@@ -5339,7 +5339,7 @@ impl State {
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
+                    BufferLocation: shadow.recorded_gpu(list, v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 };
@@ -5364,7 +5364,7 @@ impl State {
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
+                BufferLocation: shadow.recorded_gpu(list, v.address),
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
@@ -6246,7 +6246,7 @@ impl State {
                 return Ok(None);
             };
             refresh_root_srv(list, s, address, size, s.left(address));
-            (s.gpu(address), s.offset(address))
+            (s.recorded_gpu(list, address), s.offset(address))
         };
         Ok(match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -8032,7 +8032,7 @@ impl State {
             return Ok(gpu);
         }
         if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size))? {
-            let gpu = shadow.gpu(address);
+            let gpu = shadow.recorded_gpu(list, address);
             if gpu % 256 == 0 && shadow.room(address) >= u64::from(size).next_multiple_of(256) {
                 self.cbv_gpu_cache.insert((address, size), gpu);
                 return Ok(gpu);
@@ -8266,7 +8266,7 @@ impl State {
             if refresh_len == 0 {
                 return Ok(zeros(PromotedNull::Missed));
             }
-            let gpu = shadow.gpu(address);
+            let gpu = shadow.recorded_gpu(list, address);
             let offset = shadow.offset(address);
             let bias = (offset & 15) as u32;
             let direct_ok = len >= need && left >= need && offset >= u64::from(bias) && gpu >= u64::from(bias);
@@ -8905,7 +8905,7 @@ impl State {
                         let slot = self.single(heap_key, host)?;
                         host.raw_at(
                             slot,
-                            &shadow.buffer,
+                            shadow.recorded_copy_source(list),
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
                         );
@@ -8921,9 +8921,9 @@ impl State {
         }
         let slot = self.single(heap_key, host)?;
         let made = if is_raw_uav {
-            host.make_held_raw_uav(slot, &view)
+            host.make_held_raw_uav(list, slot, &view)
         } else {
-            host.make_held(slot, &view)
+            host.make_held(list, slot, &view)
         };
         let made = self.finish_held_view(heap_key, slot, made).ok()?;
         // The staged path tracks its own readiness in Seen.
@@ -10208,7 +10208,7 @@ impl State {
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
-                    None => match self.held_view(heap_key, host, &view) {
+                    None => match self.held_view(list, heap_key, host, &view) {
                         Ok(index) => index?,
                         Err(UploadUnavailable) => return Entry::unavailable(read, host.title_null()),
                     },
@@ -10255,7 +10255,7 @@ impl State {
         let Some(view) = decoded_view(crate::descriptor::record_from_words(words)) else {
             return Some(host.title_null());
         };
-        let index = self.held_view(heap_key, host, &view).ok()??;
+        let index = self.held_view(list, heap_key, host, &view).ok()??;
         readable(list, kind, &view, None).ok()?;
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
@@ -10276,7 +10276,7 @@ impl State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
-        let index = self.held_view(heap_key, host, twin).ok()??;
+        let index = self.held_view(list, heap_key, host, twin).ok()??;
         readable(list, kind, view, None).ok()?;
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
@@ -10328,9 +10328,9 @@ impl State {
 
     /// Ok(None) means no slot is free. An upload refusal leaves the
     /// unpublished slot available to the next entry in this same list.
-    fn held_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
+    fn held_view(&mut self, list: &HostList, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
         let Some(index) = self.single(heap_key, host) else { return Ok(None) };
-        self.finish_held_view(heap_key, index, host.make_held(index, view))?;
+        self.finish_held_view(heap_key, index, host.make_held(list, index, view))?;
         Ok(Some(index))
     }
 

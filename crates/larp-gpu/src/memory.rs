@@ -254,8 +254,7 @@ impl Memory {
         else {
             return Err("no copy holds the page");
         };
-        // SAFETY: a live buffer.
-        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+        let flags = shadow.host_shape().1;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return Err("its copy cannot be written by shaders");
         }

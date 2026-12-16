@@ -556,12 +556,38 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    if level >= 3 { crate::ownedslab::trim_empty(); }
+    let [live, held] = crate::ownedslab::occupancy();
+    let [committed, copy_heaps, descriptors] = crate::hostmem::breakdown();
+    let shared = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| mb(g[1][1]));
+    crate::shadow::uploaded_reuse::report_sites();
+    let [resource_escape, address_escape] = crate::shadow::uploaded_reuse::escapes();
+    tracing::info!(resource_escape, address_escape, copies_committed_mb=mb(committed), copies_heap_mb=mb(copy_heaps),
+        view_capacity_mb=mb(descriptors), shared_mb=?shared, untagged=crate::hostmem::untagged_count(),
+        "D3D12 memory breakdown");
+    let lanes = crate::ownedslab::breakdown().map(|[l,h,r]| [mb(l),mb(h),r]);
+    tracing::info!(owned=?lanes[0], taken=?lanes[1], small_upload=?lanes[2], large_upload=?lanes[3],
+        "copy slabs [live MiB, held MiB, cumulative budget refusals]");
+    let [reuse_exposed, reuse_unsent, reuse_full, reuse_cleared, reuse_failed, reuse_expired] =
+        crate::shadow::uploaded_reuse::counters();
+    let (alloc_alive, alloc_free, alloc_created, alloc_released, alloc_retired, alloc_limit) =
+        crate::allocators::occupancy();
+    let [reused_uploads, reused_owned, reused_bytes] = crate::shadow::uploaded_reuse::stats();
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
     tracing::info!(
         pools = %pools,
+        slab_live_mb = mb(live),
+        slab_held_mb = mb(held),
+        reuse_exposed, reuse_unsent, reuse_full, reuse_cleared, reuse_failed, reuse_expired,
+        alloc_alive, alloc_free, alloc_created, alloc_released, alloc_retired, alloc_limit,
+        clear_contexts = crate::shadow::uploaded_reuse::contexts(),
+        reused_uploads,
+        reused_owned,
+        reused_total_mb = mb(reused_bytes),
+        unnamed_mb = mb(f.used.saturating_sub(a.total(crate::hostmem::Place::Card))),
         ram_mb,
         committed_mb,
         pc_ram_free_mb,

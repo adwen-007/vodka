@@ -10,6 +10,10 @@ impl QueueGate {
         Self::on_queue(host, &host.queues[queue], timeout)
     }
 
+    pub(crate) fn copy(host: &Host, timeout: Duration) -> Self {
+        Self::on_queue(host, &host.copy_queue, timeout)
+    }
+
     fn on_queue(host: &Host, queue: &ID3D12CommandQueue, timeout: Duration) -> Self {
         let fence: ID3D12Fence =
             unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();

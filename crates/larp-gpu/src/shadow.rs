@@ -70,9 +70,29 @@ pub(crate) mod cold_skip;
 
 use crate::watch::PAGE;
 
+pub(crate) mod uploaded_reuse;
+
+/// Ordinary access to a shadow's native resource permanently excludes it
+/// from reuse. The two tracked paths bypass this projection only while
+/// holding the exact recording or upload owner.
+pub(crate) struct NativeBuffer {
+    pub(crate) buffer: ID3D12Resource,
+}
+
+impl std::ops::Deref for Shadow {
+    type Target = NativeBuffer;
+
+    #[track_caller]
+    fn deref(&self) -> &NativeBuffer {
+        self.exclude_reuse(0);
+        &self.native
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
-    pub(crate) buffer: ID3D12Resource,
+    native: NativeBuffer,
+    reuse: Option<uploaded_reuse::Tracking>,
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
@@ -1923,8 +1943,62 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+impl Shadow {
+    #[track_caller]
+    fn exclude_reuse(&self, reason: usize) {
+        if let Some(track) = &self.reuse && track.exposed.get().is_none() {
+            let _ = track.exposed.set((std::panic::Location::caller(), reason));
+        }
+    }
+
+    pub(crate) fn recorded_gpu(self: &Arc<Self>, list: &HostList, address: u64) -> u64 {
+        if self.reuse.is_some() {
+            list.hold_copy(self);
+        }
+        self.gpu + self.offset(address)
+    }
+
+    /// The list retains this exact generation until the GPU has finished.
+    pub(crate) fn recorded_copy_source(self: &Arc<Self>, list: &HostList) -> &ID3D12Resource {
+        if self.reuse.is_some() {
+            list.hold_copy(self);
+        }
+        &self.native.buffer
+    }
+
+    pub(crate) fn descriptor_buffer(self: &Arc<Self>, pin: &std::cell::OnceCell<Arc<Self>>) -> &ID3D12Resource {
+        if self.tracks_upload() && !Arc::ptr_eq(pin.get_or_init(|| self.clone()), self) {
+            return &self.buffer;
+        }
+        &self.native.buffer
+    }
+
+    /// The pending OwnedSend holds the Arc before submission. The submitter
+    /// records the accepted Copy fence before it can release that Arc.
+    pub(crate) fn upload_destination(&self) -> &ID3D12Resource { &self.native.buffer }
+
+    pub(crate) fn tracks_upload(&self) -> bool {
+        self.reuse.as_ref().is_some_and(|t| t.exposed.get().is_none())
+    }
+
+    pub(crate) fn note_upload_fence(&self, value: u64) {
+        if let Some(track) = &self.reuse {
+            track.copy_done.fetch_max(value, Ordering::Release);
+        }
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(track) = self.reuse.take() {
+            if let Some(&(site, reason)) = track.exposed.get() {
+                uploaded_reuse::rejected((site, reason, self.uploaded.is_none()), self.len.next_multiple_of(1 << 16));
+            } else if track.copy_done.load(Ordering::Acquire) == 0 {
+                uploaded_reuse::UNSENT.fetch_add(1, Ordering::Relaxed);
+            } else if let Some(place) = self.slab.take() {
+                track.retire(self.native.buffer.clone(), place, self.len.next_multiple_of(1 << 16), self.uploaded.is_none());
+            }
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -2185,7 +2259,9 @@ unsafe impl Sync for Shadow {}
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
+    #[track_caller]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
+        self.exclude_reuse(1);
         self.gpu + (address - self.start)
     }
 
@@ -2369,7 +2445,7 @@ impl Shadow {
     pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
-            let d = unsafe { self.buffer.GetDesc() };
+            let d = unsafe { self.native.buffer.GetDesc() };
             (d.Width, d.Flags)
         })
     }
@@ -2396,7 +2472,8 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
-            buffer,
+            native: NativeBuffer { buffer },
+            reuse: None,
             host_shape: std::sync::OnceLock::new(),
             data,
             gpu,
@@ -2468,8 +2545,7 @@ impl Shadow {
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed in a fresh range or reused after a completed full clear.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
@@ -2489,8 +2565,15 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let eligible = !window && readback.is_none() && crate::ownedslab::enabled() && uploaded_reuse::enabled();
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            if eligible && let Some((buffer, placed)) = uploaded_reuse::take(size, true) {
+                slab = Some(placed);
+                return Some(buffer);
+            }
+            let (heap, offset, placed) = crate::ownedslab::place(size, taken)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
@@ -2508,8 +2591,11 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        if eligible && slab.is_some() {
+            shadow.reuse = Some(uploaded_reuse::Tracking::default());
+        }
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2518,7 +2604,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2700,7 +2786,7 @@ impl Shadow {
         };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
+            None => match uploaded_reuse::take(size, false).or_else(|| crate::ownedslab::shadow_buffer(size, false)) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
@@ -2713,6 +2799,9 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
+        if slab.is_some() && uploaded_reuse::enabled() {
+            shadow.reuse = Some(uploaded_reuse::Tracking::default());
+        }
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4550,6 +4639,90 @@ impl OwnedSend {
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
     }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires isolated D3D12 hardware"]
+fn first_escape_reports_caller_on_hardware() {
+    let data = [0u8; 256];
+    let start = data.as_ptr() as u64;
+    let before = uploaded_reuse::escapes();
+    for kind in 0..2 {
+        let copy = Arc::new(Shadow::owned_copy(start, 256, false).unwrap());
+        let line = if kind == 0 {
+            let n = line!() + 1;
+            let _resource = copy.buffer.clone();
+            n
+        } else {
+            let n = line!() + 1;
+            let _address = copy.gpu(start);
+            n
+        };
+        let _again = copy.gpu(start);
+        let (site, reason) = copy.reuse.as_ref().unwrap().exposed.get().unwrap();
+        eprintln!("first escape {reason}: {site}");
+        assert_eq!((*reason, site.line()), (kind, line));
+        assert_eq!(site.file(), file!());
+    }
+    assert_eq!(uploaded_reuse::escapes(), [before[0]+1, before[1]+1]);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires hardware D3D12 and isolated upload queues"]
+fn owned_reuse_clears_tail_after_partial_upload() {
+    use std::time::{Duration, Instant};
+    let host = host().unwrap();
+    const SIZE: u64 = 65536;
+    let (back, ptr) = host.shared_buffer(crate::hostmem::Pool::Copies, SIZE).unwrap();
+    let run = |bytes: &[u8]| {
+        let copy = Arc::new(Shadow::owned_copy(bytes.as_ptr() as u64, bytes.len() as u64, false).unwrap());
+        assert!(copy.tracks_upload());
+        owned_upload(&copy, Upload::First);
+        let list = host.new_list().unwrap();
+        let src = copy.recorded_copy_source(&list);
+        let address = unsafe { src.GetGPUVirtualAddress() };
+        unsafe { list.list.CopyBufferRegion(&back, 0, src, 0, SIZE) };
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+        crate::host::settle_for_fence();
+        let result = unsafe { std::slice::from_raw_parts(ptr, SIZE as usize) };
+        assert_eq!(&result[..bytes.len()], bytes);
+        assert!(result[bytes.len()..].iter().all(|&b| b == 0));
+        address
+    };
+    let old = run(&vec![0xbe; SIZE as usize]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !uploaded_reuse::ready_at(old) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let baseline = crate::ownedslab::occupancy();
+    let hits = uploaded_reuse::stats()[1];
+    for n in 0..512 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !uploaded_reuse::ready_at(old) {
+            assert!(Instant::now() < deadline, "reuse timeout at {n}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(crate::ownedslab::occupancy(), baseline);
+        assert_eq!(run(&[0x47; 37][..1 + n % 37]), old);
+    }
+    assert_eq!(uploaded_reuse::stats()[1] - hits, 512);
+    assert_eq!(uploaded_reuse::contexts(), 1);
+    eprintln!("512 hits, one clear context, live/held bytes: {baseline:?}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while uploaded_reuse::counters()[5] == 0 {
+        assert!(Instant::now() < deadline, "idle heap still retained");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!uploaded_reuse::ready_at(old));
+    let after = crate::ownedslab::occupancy();
+    eprintln!("after idle: {after:?}");
+    assert_eq!(after[0] + SIZE, baseline[0]);
+    assert!(after[1] <= baseline[1]);
 }
 
 /// The uploads waiting, and the upload memory they are cut from.

@@ -17,14 +17,9 @@
 //! [`LARGEST`] is committed as before, and so is one whose heap or placement
 //! the host refuses.
 //!
-//! **What heaps keep.** A copy that lives on keeps its whole heap, with the
-//! ranges of copies gone before it. So the bytes of the copies alive
-//! (`Counts::live`) and of the heaps they keep (`Counts::kept`) are
-//! counted, and a heap is made only while the heaps kept, with it, stay
-//! within twice the copies alive and [`SLACK`] ([`may_grow`]). Past that a
-//! copy is committed on its own until copies are let go. So the heaps
-//! kept never pass twice the most bytes of copies alive at once, the slack
-//! and the heap being filled; a committed buffer each kept the bytes alive.
+//! Separate owned, taken, small upload and large upload streams. A live
+//! resource pins its heap, so each stream limits its own excess capacity.
+//! Never reassign a placed range while descriptors may still reference it.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -36,7 +31,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// Largest copy eligible for placement.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
@@ -45,16 +40,31 @@ const SLACK: u64 = 64 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
-#[derive(Default)]
 struct Counts {
+    capacity: u64,
+    refused: AtomicU64,
     live: AtomicU64,
     kept: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
-    live: AtomicU64::new(0),
-    kept: AtomicU64::new(0),
-};
+impl Counts {
+    const fn new(capacity: u64) -> Self {
+        Self { capacity, refused: AtomicU64::new(0), live: AtomicU64::new(0), kept: AtomicU64::new(0) }
+    }
+
+    fn limit(&self, live: u64) -> u64 {
+        if self.capacity == HEAP {
+            live.saturating_mul(2).saturating_add(SLACK)
+        } else {
+            live.saturating_add(live / 4).saturating_add(self.capacity * 2)
+        }
+    }
+}
+
+static COUNTS: Counts = Counts::new(8 << 20);
+static TAKEN: Counts = Counts::new(4 << 20);
+static SMALL: Counts = Counts::new(2 << 20);
+static LARGE: Counts = Counts::new(4 << 20);
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -64,7 +74,7 @@ struct Book {
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.counts.capacity, Relaxed);
     }
 }
 
@@ -84,20 +94,15 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
+#[cfg(test)]
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    fit_in(next, size, HEAP)
 }
 
-/// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+fn fit_in(next: u64, size: u64, capacity: u64) -> Option<(u64, u64)> {
+    let at = next.checked_next_multiple_of(ALIGN)?;
+    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
+    (end <= capacity).then_some((at, end))
 }
 
 /// The heap placed in now, and its next free offset.
@@ -138,7 +143,7 @@ impl<H: Clone> Slabs<H> {
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_in(n.next, bytes, counts.capacity)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -152,12 +157,15 @@ impl<H: Clone> Slabs<H> {
         // Release the book before checking the budget. The last placed
         // copy, if any, still keeps its share of the accounting alive.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if counts.kept.load(Relaxed).saturating_add(counts.capacity)
+            > counts.limit(counts.live.load(Relaxed).saturating_add(bytes))
+        {
+            counts.refused.fetch_add(1, Relaxed);
             return out;
         }
-        let Some((at, end)) = fit(0, bytes) else { return out };
+        let Some((at, end)) = fit_in(0, bytes, counts.capacity) else { return out };
         let Some(heap) = make() else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
+        counts.kept.fetch_add(counts.capacity, Relaxed);
         let book = Arc::new(Book { counts });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
@@ -177,22 +185,48 @@ impl<H: Clone> Slabs<H> {
 // The two heap types have different budgets and mapping requirements.
 // Do not let system memory occupancy prevent a VRAM allocation or vice
 // versa. A slab never reuses a range, so a partial copy still starts zeroed.
-static SHARED_COUNTS: Counts = Counts {
-    live: AtomicU64::new(0),
-    kept: AtomicU64::new(0),
-};
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+static SHARED_COUNTS: Counts = Counts::new(HEAP);
+type Lane = Mutex<Slabs<ID3D12Heap>>;
+const fn lane(counts: &'static Counts) -> Lane {
+    Mutex::new(Slabs { counts, now: None })
+}
+static SLABS: Lane = lane(&COUNTS);
+static TRANSIENT: Lane = lane(&TAKEN);
+static UP_SMALL: Lane = lane(&SMALL);
+static UP_LARGE: Lane = lane(&LARGE);
+static SHARED: Lane = lane(&SHARED_COUNTS);
+
+pub(crate) fn breakdown() -> [[u64; 3]; 4] {
+    [&COUNTS, &TAKEN, &SMALL, &LARGE].map(|c| [
+        c.live.load(Relaxed), c.kept.load(Relaxed), c.refused.load(Relaxed)
+    ])
+}
+
+pub(crate) fn occupancy() -> [u64; 2] {
+    breakdown().into_iter().fold([0, 0], |[a,b], [live,held,_]| [a+live,b+held])
+}
+
+pub(crate) fn trim_empty() {
+    for lane in [&SLABS, &TRANSIENT, &UP_SMALL, &UP_LARGE] {
+        let gone = {
+            let Ok(mut s) = lane.try_lock() else { continue };
+            if !s.now.as_ref().is_some_and(|n| Arc::strong_count(&n.book) == 1) { continue; }
+            s.now.take()
+        };
+        drop(gone);
+    }
+}
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
 }
 
 /// A fresh range for an owned copy, or None to commit on its own.
-pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+pub(crate) fn place(size: u64, taken: bool) -> Option<(ID3D12Heap, u64, Placed)> {
+    let (lane, counts) = if taken { (&TRANSIENT, &TAKEN) } else { (&SLABS, &COUNTS) };
+    place_owned(lane, size, enabled(), || make(false, counts))
 }
 
 fn place_owned<H: Clone>(
@@ -218,9 +252,10 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, || make(true))?
+        place_owned(&SHARED, size, true, || make(true, &SHARED_COUNTS))?
     } else {
-        place(size)?
+        let (lane, counts) = if size <= 256 << 10 { (&UP_SMALL, &SMALL) } else { (&UP_LARGE, &LARGE) };
+        place_owned(lane, size, enabled(), || make(false, counts))?
     };
     let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
     if !crate::poolheap::hold(&buffer, &heap) {
@@ -246,11 +281,10 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn make(shared: bool) -> Option<ID3D12Heap> {
+fn make(shared: bool, counts: &'static Counts) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
-    let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: counts.capacity,
         Properties: properties(shared),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -270,7 +304,7 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + counts.capacity) >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
@@ -280,8 +314,51 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "isolated D3D12 hardware with no concurrent title allocations"]
+    fn mixed_copy_lifetimes_on_hardware() {
+        let host = crate::host::host().unwrap();
+        let measure = |split: bool| {
+            let old = counts();
+            let mixed = lane(old);
+            let baseline = crate::hostmem::breakdown()[1];
+            let mut persistent = Vec::new();
+            let mut transient = Vec::new();
+            for _ in 0..8 {
+                for i in 0..17 {
+                    let bytes = match i { 0 => ALIGN, 16 => LARGEST - ALIGN, _ => LARGEST };
+                    let (heap, offset, token) = if !split {
+                        place_owned(&mixed, bytes, true, || make(false, old))
+                    } else if i == 0 {
+                        place(bytes, false)
+                    } else {
+                        place_owned(&UP_LARGE, bytes, true, || make(false, &LARGE))
+                    }.expect("placement unexpectedly fell back");
+                    let resource = host.uav_buffer_from(&heap, offset, bytes).unwrap();
+                    assert!(crate::poolheap::hold(&resource, &heap));
+                    if i == 0 { persistent.push((resource, token)); }
+                    else { transient.push((resource, token)); }
+                }
+            }
+            drop(transient);
+            let before_trim = crate::hostmem::breakdown()[1] - baseline;
+            trim_empty();
+            let after_trim = crate::hostmem::breakdown()[1] - baseline;
+            drop(persistent);
+            drop(mixed);
+            trim_empty();
+            assert_eq!(crate::hostmem::breakdown()[1], baseline);
+            (before_trim, after_trim)
+        };
+        let old = measure(false);
+        let new = measure(true);
+        eprintln!("D3D12 bytes before/after trim: mixed={old:?}, split={new:?}");
+        assert_eq!(old, (128 << 20, 128 << 20));
+        assert_eq!(new, (12 << 20, 8 << 20));
+    }
+
     fn counts() -> &'static Counts {
-        Box::leak(Box::default())
+        Box::leak(Box::new(Counts::new(HEAP)))
     }
 
     #[test]

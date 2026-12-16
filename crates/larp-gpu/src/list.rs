@@ -310,6 +310,247 @@ pub(crate) struct Detached {
     _state: Option<crate::draw::State>,
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an isolated D3D12 adapter and late submissions"]
+fn uploaded_descriptor_owner_survives_recording_and_blocked_flight() {
+    use crate::host::wait_test_support::{QueueGate, queue_state};
+    use crate::queues::GRAPHICS;
+    use std::sync::{Arc, Weak};
+    use std::time::Duration;
+
+    let host = crate::host::host().expect("D3D12 host");
+    let heap = crate::descriptor::host::HostHeap::new(false, 4).unwrap();
+    let recording = host.new_list().unwrap();
+    let discarded = host.new_list().unwrap();
+    let (back, data) = host.shared_buffer(crate::hostmem::Pool::Copies, 256).unwrap();
+    let mut owner = Weak::new();
+    let mut old = 0;
+    crate::shadow::first_upload_tests::with_object_size(65525, |bytes| {
+        let address = bytes.as_ptr() as u64;
+        let shadow = crate::shadow::find(address, 256).unwrap();
+        assert!(shadow.has_uploaded());
+        owner = Arc::downgrade(&shadow);
+        // Complete the initial production upload before unregistering the object.
+        let initial = host.new_list().unwrap();
+        initial.note_gpu_work();
+        initial.close();
+        host.execute(&[&initial]);
+        let view = crate::descriptor::View::Constant(address, 256);
+        for (i, list) in [&recording, &discarded].into_iter().enumerate() {
+            assert!(heap.make_held(list, i as u32, &view).unwrap().0.is_some());
+        }
+        let _ = shadow.host_shape();
+        assert!(shadow.tracks_upload(), "a list-local descriptor must remain eligible");
+        old = shadow.recorded_gpu(&recording, address);
+        // Use the same allocation in the recording, without taking another pin.
+        unsafe { recording.list.CopyBufferRegion(&back, 0, shadow.recorded_copy_source(&recording), 0, 256) };
+        recording.note_gpu_work();
+        recording.close();
+        discarded.close();
+    });
+    // Both recordings precede submit. Removing one must leave the other pin.
+    assert!(owner.strong_count() >= 2);
+    discarded.release();
+    assert_eq!(owner.strong_count(), 1, "only the surviving recording owns the allocation");
+    let detached = Detached { host: HostLease::new(recording), _uploads: Vec::new(), _state: None };
+    let gate = QueueGate::new(host, GRAPHICS, Duration::from_secs(10));
+    host.execute_late(vec![detached], vec![0], GRAPHICS, [0; 2]);
+    let state = queue_state(host, GRAPHICS);
+    assert!(gate.is_closed() && state.completed < state.signalled);
+    assert!(owner.upgrade().is_some());
+    drop(gate);
+    crate::host::settle_for_fence();
+    assert!(queue_state(host, GRAPHICS).completed >= state.signalled);
+    // Fence completion precedes the relay thread returning the host list.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while owner.strong_count() != 0 {
+        assert!(std::time::Instant::now() < deadline, "relay did not release the recorded pin");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while !crate::shadow::uploaded_reuse::ready_at(old) {
+        assert!(std::time::Instant::now() < deadline, "list-local descriptor was not recycled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    crate::shadow::first_upload_tests::with_object_size(257, |bytes| {
+        let copy = crate::shadow::find(bytes.as_ptr() as u64, 257).unwrap();
+        assert_eq!(copy.gpu(bytes.as_ptr() as u64), old);
+        assert!(!copy.tracks_upload(), "unscoped GPU address must disqualify the next generation");
+    });
+    // SAFETY: the fenced list copied 256 bytes to this live mapped buffer.
+    assert!(unsafe { std::slice::from_raw_parts(data, 256) }.iter().all(|&b| b == 0x35));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "run alone with LARP_UPLOADED_SLAB_REUSE=1, late submissions and hardware D3D12"]
+fn used_uploaded_copy_returns_only_after_both_queue_flights_and_full_clear() {
+    use crate::host::wait_test_support::{QueueGate, queue_state};
+    use crate::queues::{GRAPHICS, COMPUTE};
+    use crate::shadow::{first_upload_tests as fixture, uploaded_reuse::ready_at};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    assert_eq!(std::env::var("LARP_UPLOADED_SLAB_REUSE").as_deref(), Ok("1"));
+    let host = crate::host::host().unwrap();
+    let detach = |host| Detached { host: HostLease::new(host), _uploads: vec![], _state: None };
+    let make = |compute| host.new_list_for(compute).unwrap();
+    let wait = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for GPU retirement / ready resource");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    const SIZE: u64 = 65536;
+    let (back, data) = host.shared_buffer(crate::hostmem::Pool::Copies, SIZE * 2).unwrap();
+    let flush = || {
+        let list = make(false);
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+    };
+    let graph = make(false);
+    let comp = make(true);
+    let discard = make(false);
+    let mut old = 0;
+    let mut title_destination = vec![0u8; 256];
+    fixture::with_object_size(SIZE as usize, |bytes| {
+        let addr = bytes.as_ptr() as u64;
+        bytes.fill(0xA9);
+        let copy = crate::shadow::find(addr, SIZE).unwrap();
+        flush();
+        assert!(copy.tracks_upload());
+        // Record through the actual buffer-to-buffer path used by title calls.
+        assert!(copy_owned(&graph, title_destination.as_mut_ptr() as u64, addr, 256));
+        assert!(copy.tracks_upload(), "the narrow native copy path must preserve eligibility");
+        for (list, at) in [(&graph, 0), (&comp, SIZE)] {
+            let src = copy.recorded_copy_source(list);
+            old = unsafe { src.GetGPUVirtualAddress() };
+            unsafe { list.list.CopyBufferRegion(&back, at, src, 0, SIZE) };
+            list.note_gpu_work();
+            list.close();
+        }
+        copy.recorded_copy_source(&discard);
+        discard.close();
+    });
+    let graph = detach(graph);
+    let comp = detach(comp);
+    let probe = || {
+        assert!(!ready_at(old));
+        let (_bytes, copy) = fixture::fresh_small(SIZE as usize);
+        // A fresh (unsubmitted) probe is ineligible for the return queue.
+        let addr = copy.gpu(copy.span().0);
+        assert_ne!(addr, old);
+    };
+    probe();
+    discard.release();
+    probe();
+    let g = QueueGate::new(host, GRAPHICS, Duration::from_secs(12));
+    let c = QueueGate::new(host, COMPUTE, Duration::from_secs(12));
+    host.execute_late(vec![graph], vec![0], GRAPHICS, [0; 2]);
+    host.execute_late(vec![comp], vec![0], COMPUTE, [0; 2]);
+    let gs = queue_state(host, GRAPHICS);
+    let cs = queue_state(host, COMPUTE);
+    assert!(g.is_closed() && c.is_closed() && gs.completed < gs.signalled && cs.completed < cs.signalled);
+    probe();
+    drop(g);
+    wait(&|| queue_state(host, GRAPHICS).completed >= gs.signalled);
+    assert!(c.is_closed() && queue_state(host, COMPUTE).completed < cs.signalled);
+    probe();
+    drop(c);
+    crate::host::settle_for_fence();
+    wait(&|| ready_at(old));
+    assert!(unsafe { std::slice::from_raw_parts(data, (2 * SIZE) as usize) }.iter().all(|&b| b == 0xA9));
+
+    // Real first upload of just 37 bytes into the same previously dirty resource.
+    let read = |copy: &Arc<crate::shadow::Shadow>| {
+        let list = make(false);
+        let src = copy.recorded_copy_source(&list);
+        unsafe { list.list.CopyBufferRegion(&back, 0, src, 0, SIZE) };
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+        unsafe { src.GetGPUVirtualAddress() }
+    };
+    fixture::with_object_size(37, |bytes| {
+        bytes.fill(0x63);
+        let copy = crate::shadow::find(bytes.as_ptr() as u64, 37).unwrap();
+        assert_eq!(read(&copy), old);
+        let dump = unsafe { std::slice::from_raw_parts(data, SIZE as usize) };
+        assert!(dump[..37].iter().all(|&b| b == 0x63));
+        assert!(dump[37..].iter().all(|&b| b == 0));
+    });
+    wait(&|| ready_at(old));
+    fixture::reset_idle_staging();
+    fixture::with_object_size(37, |bytes| {
+        let addr = bytes.as_ptr() as u64;
+        assert!(fixture::refuse_once(|| crate::shadow::find(addr, 37)).is_none());
+        assert!(!crate::shadow::owned_sends_waiting());
+        assert!(!ready_at(old));
+        bytes.fill(0x47);
+        let copy = crate::shadow::find(addr, 37).unwrap();
+        read(&copy);
+        let dump = unsafe { std::slice::from_raw_parts(data, SIZE as usize) };
+        assert!(dump[..37].iter().all(|&b| b == 0x47));
+        assert!(dump[37..].iter().all(|&b| b == 0));
+    });
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "run alone with the experiment enabled, a copy queue and hardware D3D12"]
+fn uploaded_reuse_waits_for_gated_copy_and_falls_back_when_zero_upload_is_refused() {
+    use crate::host::wait_test_support::{QueueGate, queue_state};
+    use crate::shadow::{first_upload_tests::with_object_size, uploaded_reuse::{REFUSE_ZERO, ready_at}};
+    use crate::queues::GRAPHICS;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    assert!(crate::shadow::uploaded_reuse::enabled());
+    REFUSE_ZERO.store(true, Ordering::Release);
+    let host = crate::host::host().unwrap();
+    let (back, data) = host.shared_buffer(crate::hostmem::Pool::Copies, 65536).unwrap();
+    let mut previous = 0;
+    for value in [0xA3u8, 0x58] {
+        with_object_size(29, |bytes| {
+            bytes.fill(value);
+            let copy = crate::shadow::find(bytes.as_ptr() as u64, 29).unwrap();
+            let list = host.new_list().unwrap();
+            let src = copy.recorded_copy_source(&list);
+            let at = unsafe { src.GetGPUVirtualAddress() };
+            assert_ne!(at, previous);
+            previous = at;
+            unsafe { list.list.CopyBufferRegion(&back, 0, src, 0, 65536) };
+            list.note_gpu_work();
+            list.close();
+            let gate = QueueGate::copy(host, Duration::from_secs(10));
+            host.execute_late(vec![Detached { host: HostLease::new(list), _uploads: vec![], _state: None }], vec![0], GRAPHICS, [0; 2]);
+            let state = queue_state(host, GRAPHICS);
+            assert!(gate.is_closed() && state.completed < state.signalled);
+            assert!(!ready_at(at));
+            drop(gate);
+            crate::host::settle_for_fence();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while queue_state(host, GRAPHICS).completed < state.signalled {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let got = unsafe { std::slice::from_raw_parts(data, 65536) };
+            assert!(got[..29].iter().all(|&b| b == value));
+            assert!(got[29..].iter().all(|&b| b == 0));
+        });
+        assert!(!ready_at(previous));
+    }
+    assert!(!REFUSE_ZERO.load(Ordering::Acquire), "the zero allocation was not requested");
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn submit_pin_test(host: &crate::host::Host, list: crate::host::HostList) {
+    let detached = Detached { host: HostLease::new(list), _uploads: Vec::new(), _state: None };
+    host.execute_late(vec![detached], vec![0], crate::queues::GRAPHICS, [0; 2]);
+}
+
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
@@ -1252,7 +1493,8 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, &from.buffer, Some(&to.buffer));
+    let source = from.recorded_copy_source(list);
+    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, source, Some(&to.buffer));
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
@@ -1265,7 +1507,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.list.CopyBufferRegion(&through, 0, source, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1275,10 +1517,10 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            list.list.CopyBufferRegion(&to.buffer, into, source, at, len);
         }
     }
-    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyAfter, &from.buffer, Some(&to.buffer));
+    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyAfter, source, Some(&to.buffer));
     true
 }
 
@@ -1565,9 +1807,10 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, &shadow.buffer, None);
+    let source = shadow.recorded_copy_source(list);
+    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, source, None);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
-        return Some((shadow.buffer.clone(), at));
+        return Some((source.clone(), at));
     }
     let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
@@ -1576,7 +1819,7 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        list.list.CopyBufferRegion(&through, 0, source, at, bytes);
         list.list.ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,

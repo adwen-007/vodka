@@ -8541,7 +8541,7 @@ impl Host {
                 .iter()
                 .map(|send| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
+                    to: send.copy.upload_destination(),
                     from: &send.upload,
                     offset: send.offset,
                     at: 0,
@@ -8549,6 +8549,12 @@ impl Host {
                 })
                 .collect();
             batch.record(self, &copies, true);
+            if up.iter().any(|send| send.copy.tracks_upload()) {
+                batch.flush(self, number);
+                self.signal_copies();
+                let value = self.copy_sent.load(Ordering::Acquire);
+                for send in &up { send.copy.note_upload_fence(value); }
+            }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -8852,6 +8858,8 @@ impl Host {
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    pub(crate) fn upload_fence(&self) -> &ID3D12Fence { &self.copy_fence }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):

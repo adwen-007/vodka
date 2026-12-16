@@ -191,7 +191,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(resource, Some(pool), place_of(heap), bytes, &COMMITTED_COPIES);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -199,7 +199,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, Some(pool), place_of(&desc.Properties), desc.SizeInBytes, &HEAP_COPIES);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -226,20 +226,36 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
-/// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+static COMMITTED_COPIES: AtomicU64 = AtomicU64::new(0);
+static HEAP_COPIES: AtomicU64 = AtomicU64::new(0);
+static VIEW_CAPACITY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn untagged_count() -> u64 { UNTAGGED.load(Ordering::Relaxed) as u64 }
+
+pub(crate) fn breakdown() -> [u64; 3] {
+    [&COMMITTED_COPIES, &HEAP_COPIES, &VIEW_CAPACITY].map(|v| v.load(Ordering::Relaxed))
+}
+
+// Logical capacity only: DXGI does not report the residency of a descriptor heap.
+pub(crate) fn view_capacity(heap: &ID3D12DescriptorHeap, bytes: u64) {
+    tag(heap, None, Place::Card, bytes, &VIEW_CAPACITY);
+}
+
+fn tag(object: &ID3D12Object, pool: Option<Pool>, place: Place, bytes: u64, counter: &'static AtomicU64) {
+    let extra = (pool.is_none() || (pool == Some(Pool::Copies) && place == Place::Card)).then_some(counter);
+    if let Some(c) = extra { c.fetch_add(bytes, Ordering::Relaxed); }
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, extra }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
-    add(pool, place, bytes);
+    if let Some(p) = pool { add(p, place, bytes); }
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
         // `unknown` goes here and takes the bytes out again.
         if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
+            tracing::warn!(error = %e, pool = ?pool, bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
         }
     }
 }
@@ -251,9 +267,10 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
 struct Tag {
     methods: &'static Methods,
     refs: AtomicU32,
-    pool: Pool,
+    pool: Option<Pool>,
     place: Place,
     bytes: u64,
+    extra: Option<&'static AtomicU64>,
 }
 
 #[repr(C)]
@@ -296,7 +313,8 @@ impl Tag {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if let Some(p) = tag.pool { sub(p as usize, tag.place as usize, tag.bytes); }
+            if let Some(c) = tag.extra { c.fetch_sub(tag.bytes, Ordering::Relaxed); }
         }
         left
     }

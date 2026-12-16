@@ -264,6 +264,7 @@ fn target(heap: &Heap, slot: u32) -> super::host::StagedTarget<'_> {
 /// let go when its kept view is dropped, which only the order of lists
 /// does ([`retire`]).
 pub(crate) struct Staged {
+    _owner: super::host::DescriptorOwner,
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
@@ -492,6 +493,7 @@ impl Drop for FrameSet {
 
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
 pub(crate) struct Framed {
+    _owner: super::host::DescriptorOwner,
     view: View,
     /// Its staging slot, and the slot's index in its heap.
     slot: u32,
@@ -2076,21 +2078,21 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     // the heap's table of shifts, and for buffer views the already-resolved
     // host copy (avoids a duplicate `shadow::found` table lookup).
     let made = super::host::make_resolved(&view, at, if buffer { range } else { None });
-    let (resource, resolved) = match staged_upload(slot, made, |slot| with_mine(|m| m.slots.push(slot)))? {
-        Some((resource, shift, resolved)) => {
+    let (resource, resolved, owner) = match staged_upload(slot, made, |slot| with_mine(|m| m.slots.push(slot)))? {
+        Some((resource, shift, resolved, owner)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            (resource, resolved)
+            (resource, resolved, owner)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            (None, None)
+            (None, None, super::host::DescriptorOwner::default())
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -2130,6 +2132,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
     let staged = Staged {
+        _owner: owner,
         slot,
         index: heap.base + slot,
         resource,
@@ -2311,7 +2314,7 @@ impl Mine {
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         let made = super::host::make_resolved(&view, target(heap, slot), Some(range));
-        let Some((resource, shift, resolved)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
+        let Some((resource, shift, resolved, owner)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2327,6 +2330,7 @@ impl Mine {
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
         let framed = Framed {
+            _owner: owner,
             is_texture: super::host::is_texture_view(&view),
             view,
             slot,
@@ -3154,6 +3158,58 @@ mod tests {
 
     #[test]
     #[ignore = "requires D3D12 and an isolated staging heap; run with --ignored --exact"]
+    fn staged_buffers_retire_after_last_reader() {
+        use crate::shadow::{first_upload_tests::with_object_size, uploaded_reuse::ready_at};
+        use std::time::{Duration, Instant};
+        let host = crate::host::host().unwrap();
+        let views = crate::descriptor::test_view_heap();
+        views.host().unwrap();
+        let mut previous = 0;
+        for unordered in [false, true, false] {
+            let mut live = Live::default();
+            live.begin();
+            let mut address = 0;
+            with_object_size(65536, |bytes| {
+                let base = bytes.as_ptr() as u64;
+                let mut r = [0u32;14];
+                r[0] = 1;
+                r[4] = bytes.len() as u32;
+                let mut d = [0u32;16];
+                d[1] = 1;
+                d[2] = if unordered {0} else {5768};
+                let i = if unordered {4} else {6};
+                d[i] = 64;
+                d[i+1] = 4;
+                d[10] = base as u32;
+                d[11] = (base >> 32) as u32;
+                let (mut kept, _) = make_kept(View::Placed(unordered,r,d), 0).ok().unwrap();
+                let k = Arc::get_mut(&mut kept).unwrap();
+                let copy = k.staged._owner.0.as_ref().unwrap();
+                assert!(copy.tracks_upload());
+                address = unsafe { k.staged.resource.as_ref().unwrap().GetGPUVirtualAddress() };
+                if previous != 0 { assert_eq!(previous, address); }
+                k.resolved = None;
+                let list = host.new_list().unwrap();
+                list.note_gpu_work();
+                list.close();
+                host.execute(&[&list]);
+                retire(Ended::Kept(kept));
+            });
+            assert!(!ready_at(address));
+            live.end();
+            crate::host::settle_for_fence();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready_at(address) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            previous = address;
+        }
+        assert_eq!(crate::shadow::uploaded_reuse::stats()[0], 2);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 and an isolated staging heap; run with --ignored --exact"]
     fn kept_drop_uses_the_retained_resource_without_title_data() {
         use crate::descriptor::host::{LAST_NULL_UAV, write_shift};
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
@@ -3415,6 +3471,7 @@ mod tests {
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
             staged: Staged {
+                _owner: super::super::host::DescriptorOwner::default(),
                 slot: 0,
                 index: 0,
                 resource: None,

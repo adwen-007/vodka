@@ -47,6 +47,11 @@ pub(crate) fn refuse_once<T>(test: impl FnOnce() -> T) -> T {
 /// The tests never submit a command list or rely on inducing real memory pressure.
 #[cfg(windows)]
 pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
+    with_object_size(5 << 20, test)
+}
+
+#[cfg(windows)]
+pub(crate) fn with_object_size(len: usize, test: impl FnOnce(&mut [u8])) {
     use crate::bufobj::{self, Heap, Object};
     use std::sync::Arc;
 
@@ -62,12 +67,29 @@ pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
 
     assert!(!bufobj::direct_wanted(), "run without LARP_OBJECT_DIRECT");
     assert!(super::buffers().is_empty() && !super::owned_sends_waiting(), "run in isolation");
-    let mut bytes = vec![0x35u8; 5 << 20];
+    let mut bytes = vec![0x35u8; len];
     let object = Object::new(bytes.as_mut_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
     assert!(bufobj::created(&object).is_empty());
     let _guard = RegisteredObject(object.clone());
     super::register_object(object);
     test(&mut bytes);
+}
+
+#[cfg(windows)]
+pub(crate) fn fresh_small(len: usize) -> (Vec<u8>, Shadow) {
+    let backing = vec![0u8; len];
+    let object = crate::bufobj::Object::new(backing.as_ptr() as usize, len, 0, 0,
+        crate::bufobj::Heap::Coherent, false, false);
+    (backing, Shadow::uploaded_copy(object).unwrap())
+}
+
+#[cfg(windows)]
+pub(crate) fn reset_idle_staging() {
+    assert!(!owned_sends_waiting());
+    assert_eq!(crate::host::started(), crate::host::finished());
+    let mut sends = OWNED_SENDS.lock().unwrap();
+    assert!(sends.sends.is_empty());
+    sends.staging = crate::staging::Staging::new("test first-upload arena", crate::bufobj::upload_memory);
 }
 
 #[cfg(windows)]

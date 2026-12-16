@@ -1865,6 +1865,9 @@ impl FrameWarpEngine {
         {
             return false;
         }
+        if let Some(t) = &out {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+        }
         self.output = out;
         self.out_size = size;
         self.out_fmt = fmt;

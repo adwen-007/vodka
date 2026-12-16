@@ -233,6 +233,7 @@ impl Field {
                 )
                 .map_err(|e| format!("field texture {size:?}: {e}"))?;
             let texture = texture.ok_or("missing field texture")?;
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &props, &texture);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,

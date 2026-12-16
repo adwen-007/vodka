@@ -12,7 +12,7 @@
 //! can keep each buffer's peak allocation in VRAM. Over a long session,
 //! heavy lists eventually grow every allocator in the pool. Release an
 //! idle allocator after [`RETIRE_AFTER_WINE`] resets to return that memory,
-//! at most once per frame. Native Windows keeps allocators indefinitely.
+//! at most once per frame. Native Windows uses [`RETIRE_AFTER_WINDOWS`] resets.
 //! `LARP_ALLOCATOR_RESETS` overrides either default, with zero disabling
 //! retirement.
 //!
@@ -81,6 +81,7 @@ struct State {
 impl Drop for Pooled {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        RELEASED.fetch_add(1, Relaxed);
     }
 }
 
@@ -124,9 +125,10 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), 
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
 const RETIRE_AFTER_WINE: u32 = 600;
+const RETIRE_AFTER_WINDOWS: u32 = 300;
 
 fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
-    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { RETIRE_AFTER_WINDOWS })
 }
 
 /// A zero limit disables retirement.
@@ -209,8 +211,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retirement_defaults_to_wine_and_respects_explicit_limits() {
-        assert_eq!(retirement_limit(None, false), 0);
+    #[ignore = "requires isolated native Windows D3D12 with default retirement"]
+    fn native_rotation_after_300_resets() {
+        assert_eq!(retire_after(), 300);
+        let mut item = take(COPY, false).unwrap();
+        let original = Arc::downgrade(&item);
+        let (_, _, created, released, retired, _) = occupancy();
+        for n in 1..=300 {
+            free(item);
+            item = take(COPY, false).unwrap();
+            assert!(original.ptr_eq(&Arc::downgrade(&item)));
+            assert_eq!(item.resets.load(Relaxed), n);
+        }
+        free(item);
+        assert!(original.upgrade().is_none());
+        let replacement = take(COPY, false).unwrap();
+        assert_eq!(replacement.resets.load(Relaxed), 0);
+        let (_, _, made, dropped, aged, _) = occupancy();
+        assert_eq!((made - created, dropped - released, aged - retired), (1, 1, 1));
+        free(replacement);
+    }
+
+    #[test]
+    fn retirement_respects_platform_defaults_and_explicit_limits() {
+        assert_eq!(retirement_limit(None, false), 300);
+        assert_eq!(retirement_limit(Some("0"), false), 0);
+        assert_eq!(retirement_limit(Some("invalid"), false), 300);
         assert_eq!(retirement_limit(None, true), 600);
         assert_eq!(retirement_limit(Some(" 0 "), true), 0);
         assert_eq!(retirement_limit(Some("12"), false), 12);
@@ -338,6 +364,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
+            CREATED.fetch_add(1, Relaxed);
             Arc::new(Pooled {
                 allocator,
                 kind,
@@ -387,6 +414,21 @@ const RETIRED: usize = 5;
 /// ([`skipped`]); allocators alive; and, since the start, allocators
 /// released for their age ([`retires`]).
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+static CREATED: AtomicU64 = AtomicU64::new(0);
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn occupancy() -> (u64, usize, u64, u64, u64, u32) {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum();
+    (
+        COUNTS[ALIVE].load(Relaxed),
+        free,
+        CREATED.load(Relaxed),
+        RELEASED.load(Relaxed),
+        COUNTS[RETIRED].load(Relaxed),
+        retire_after(),
+    )
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
